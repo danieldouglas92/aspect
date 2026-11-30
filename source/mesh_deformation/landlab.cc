@@ -33,6 +33,7 @@
 #include <deal.II/fe/fe_values.h>
 
 #include <fstream>
+#include <limits>
 #include <numeric>
 
 #include <cfenv>
@@ -261,6 +262,82 @@ namespace aspect
       // sent from Landlab.
       std::vector<Tensor<1,dim>> velocities(current_solution_at_points.size(), Tensor<1,dim>());
 
+      const auto evaluate_coordinates = [&](const ArrayView<Tensor<1,dim>> &values,
+                                            const typename Utilities::MPI::RemotePointEvaluation<dim>::CellData &cell_data)
+      {
+        for (const auto cell_index : cell_data.cell_indices())
+          {
+            const auto cell = cell_data.get_active_cell_iterator(cell_index);
+            const ArrayView<const Point<dim>> unit_points = cell_data.get_unit_points(cell_index);
+            for (unsigned int point_index = 0; point_index < unit_points.size(); ++point_index)
+              values[cell_data.reference_point_ptrs[cell_index] + point_index] =
+                this->get_mapping().transform_unit_to_real_cell(cell, unit_points[point_index]);
+          }
+      };
+
+      const auto mapped_coordinates = this->remote_point_evaluator->template evaluate_and_process<Tensor<1,dim>>(evaluate_coordinates);
+      const auto &point_ptrs = this->remote_point_evaluator->get_point_ptrs();
+
+      std::vector<Tensor<1,dim>> spherical_velocities;
+      if (is_spherical)
+        {
+          const auto &velocity_fe = this->get_fe().base_element(this->introspection().base_elements.velocities);
+          const std::vector<Point<dim>> &support_points = velocity_fe.get_unit_support_points();
+          AssertDimension(support_points.size(), velocity_fe.dofs_per_cell);
+
+          const auto evaluate_spherical_velocity = [&](const ArrayView<Tensor<1,dim>> &values,
+                                                       const typename Utilities::MPI::RemotePointEvaluation<dim>::CellData &cell_data)
+          {
+            FEValues<dim> support_values(this->get_mapping(), this->get_fe(),
+                                         Quadrature<dim>(support_points), update_values | update_quadrature_points);
+            std::vector<Tensor<1,dim>> cartesian_velocities(support_points.size());
+            std::vector<Tensor<1,dim>> spherical_at_support_points(support_points.size());
+
+            for (const auto cell_index : cell_data.cell_indices())
+              {
+                const auto cell = cell_data.get_active_cell_iterator(cell_index)->as_dof_handler_iterator(this->get_dof_handler());
+                support_values.reinit(cell);
+                support_values[this->introspection().extractors.velocities].get_function_values(this->get_solution(), cartesian_velocities);
+
+                for (unsigned int support_index = 0; support_index < support_points.size(); ++support_index)
+                  {
+                    const Point<dim> &position = support_values.quadrature_point(support_index);
+                    const auto spherical_position = Utilities::Coordinates::cartesian_to_spherical_coordinates(position);
+                    const double phi = spherical_position[1];
+                    const auto &velocity = cartesian_velocities[support_index];
+
+                    if constexpr (dim == 2)
+                      {
+                        spherical_at_support_points[support_index][0] = velocity[0] * std::cos(phi) + velocity[1] * std::sin(phi);
+                        spherical_at_support_points[support_index][1] = -velocity[0] * std::sin(phi) + velocity[1] * std::cos(phi);
+                      }
+                    else
+                      {
+                        const double theta = spherical_position[2];
+                        spherical_at_support_points[support_index][0] = velocity[0] * std::sin(theta) * std::cos(phi)
+                                                                        + velocity[1] * std::sin(theta) * std::sin(phi)
+                                                                        + velocity[2] * std::cos(theta);
+                        spherical_at_support_points[support_index][1] = -velocity[0] * std::sin(phi) + velocity[1] * std::cos(phi);
+                        spherical_at_support_points[support_index][2] = velocity[0] * std::cos(theta) * std::cos(phi)
+                                                                        + velocity[1] * std::cos(theta) * std::sin(phi)
+                                                                        - velocity[2] * std::sin(theta);
+                      }
+                  }
+
+                const ArrayView<const Point<dim>> unit_points = cell_data.get_unit_points(cell_index);
+                for (unsigned int point_index = 0; point_index < unit_points.size(); ++point_index)
+                  {
+                    Tensor<1,dim> interpolated_velocity;
+                    for (unsigned int support_index = 0; support_index < support_points.size(); ++support_index)
+                      interpolated_velocity += velocity_fe.shape_value(support_index, unit_points[point_index]) * spherical_at_support_points[support_index];
+                    values[cell_data.reference_point_ptrs[cell_index] + point_index] = interpolated_velocity;
+                  }
+              }
+          };
+
+          spherical_velocities = this->remote_point_evaluator->template evaluate_and_process<Tensor<1,dim>>(evaluate_spherical_velocity);
+        }
+
       if (this_rank_runs_landlab)
         {
           // Build a dictionary with solution values for each variable to pass to Python.
@@ -292,6 +369,41 @@ namespace aspect
               for (unsigned int j=0; j<current_solution_at_points.size(); ++j)
                 {
                   variable_data[i][j] = current_solution_at_points[j][i];
+                }
+            }
+
+          const std::vector<std::string> coordinate_names = {"x coordinate", "y coordinate", "z coordinate"};
+          for (unsigned int component = 0; component < dim; ++component)
+            {
+              std::vector<double> coordinates(current_solution_at_points.size(), std::numeric_limits<double>::quiet_NaN());
+              for (unsigned int point_index = 0; point_index < coordinates.size(); ++point_index)
+                if (point_ptrs[point_index] != point_ptrs[point_index + 1])
+                  {
+                    coordinates[point_index] = 0.0;
+                    for (unsigned int entry = point_ptrs[point_index]; entry < point_ptrs[point_index + 1]; ++entry)
+                      coordinates[point_index] += mapped_coordinates[entry][component];
+                    coordinates[point_index] /= point_ptrs[point_index + 1] - point_ptrs[point_index];
+                  }
+              variable_names.push_back(coordinate_names[component]);
+              variable_data.push_back(std::move(coordinates));
+            }
+
+          if (is_spherical)
+            {
+              const std::vector<std::string> spherical_names = {"radial velocity", "azimuthal velocity", "polar velocity"};
+              for (unsigned int component = 0; component < dim; ++component)
+                {
+                  std::vector<double> component_values(current_solution_at_points.size(), std::numeric_limits<double>::quiet_NaN());
+                  for (unsigned int point_index = 0; point_index < component_values.size(); ++point_index)
+                    if (point_ptrs[point_index] != point_ptrs[point_index + 1])
+                      {
+                        component_values[point_index] = 0.0;
+                        for (unsigned int entry = point_ptrs[point_index]; entry < point_ptrs[point_index + 1]; ++entry)
+                          component_values[point_index] += spherical_velocities[entry][component];
+                        component_values[point_index] /= point_ptrs[point_index + 1] - point_ptrs[point_index];
+                      }
+                  variable_names.push_back(spherical_names[component]);
+                  variable_data.push_back(std::move(component_values));
                 }
             }
 
