@@ -91,6 +91,11 @@ namespace aspect
                                                    AffineConstraints<double> &constraints) const override;
 
         /**
+         * Returns whether or not the plugin requires surface stabilization
+         */
+        bool needs_surface_stabilization () const override;
+
+        /**
          * Declare parameters.
          */
         static

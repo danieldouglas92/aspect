@@ -125,6 +125,20 @@ namespace aspect
 
 
     template <int dim>
+    bool
+    Landlab<dim>::
+    needs_surface_stabilization () const
+    {
+#ifdef ASPECT_WITH_LANDLAB
+      return true;
+#else
+      return false;
+#endif
+    }
+
+
+
+    template <int dim>
     double
     Landlab<dim>::
     boundary_composition (const types::boundary_id boundary_indicator,
